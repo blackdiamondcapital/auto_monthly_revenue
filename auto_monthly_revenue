@@ -1,0 +1,159 @@
+from selenium import webdriver
+from selenium.webdriver.chrome.options import Options
+from selenium.webdriver.common.by import By
+from selenium.common.exceptions import NoSuchElementException, TimeoutException
+from selenium.webdriver.support.ui import WebDriverWait
+from selenium.webdriver.support import expected_conditions as EC
+import time
+import os
+import sys
+
+# ================== 設定區 ==================
+home_dir = os.path.expanduser("~")
+download_dir = os.path.join(home_dir, "Downloads", "mops_csv")
+os.makedirs(download_dir, exist_ok=True)
+
+# 起始與結束年（民國年）
+START_YEAR_TW = 109   # 民國100年 = 西元2011
+END_YEAR_TW = 114     # 民國114年 = 西元2025（可自行調整）
+
+# 每次下載間隔（秒），避免被封
+DELAY_BETWEEN = 2
+
+# 重試次數
+MAX_RETRIES = 3
+
+# ===========================================
+
+def tw_year_to_ad(year_tw):
+    """民國年 → 西元年"""
+    return year_tw + 1911
+
+def ad_to_tw_year(year_ad):
+    """西元年 → 民國年"""
+    return year_ad - 1911
+
+# 轉換年份範圍
+start_ad = tw_year_to_ad(START_YEAR_TW)
+end_ad = tw_year_to_ad(END_YEAR_TW)
+
+# 產生所有年份與月份組合
+tasks = []
+for year_ad in range(start_ad, end_ad + 1):
+    year_tw = ad_to_tw_year(year_ad)
+    for month in range(1, 13):
+        tasks.append((year_tw, month))
+
+print(f"共需下載 {len(tasks)} 個檔案（{START_YEAR_TW}~{END_YEAR_TW} 年，每年12個月）\n")
+
+# ================== Chrome 設定 ==================
+chrome_options = Options()
+
+prefs = {
+    "download.default_directory": download_dir,
+    "download.prompt_for_download": False,
+    "download.directory_upgrade": True,
+    "safebrowsing.enabled": True,
+    "safebrowsing.disable_download_protection": True,
+    "profile.default_content_setting_values.automatic_downloads": 1
+}
+chrome_options.add_experimental_option("prefs", prefs)
+
+chrome_options.add_argument("--disable-blink-features=AutomationControlled")
+chrome_options.add_experimental_option("excludeSwitches", ["enable-automation"])
+chrome_options.add_experimental_option("useAutomationExtension", False)
+chrome_options.add_argument(
+    "user-agent=Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+)
+# chrome_options.add_argument("--headless=new")  # 背景執行（測試穩定後再開）
+
+driver = webdriver.Chrome(options=chrome_options)
+driver.set_window_size(1200, 800)
+wait = WebDriverWait(driver, 10)
+
+# ================== 下載函數 ==================
+def download_csv(year_tw, month, retry=0):
+    url = f"https://mopsov.twse.com.tw/nas/t21/sii/t21sc03_{year_tw}_{month}_0.html"
+    filename = f"t21sc03_{year_tw}_{month}_0.csv"
+    filepath = os.path.join(download_dir, filename)
+
+    # 若已存在，跳過
+    if os.path.exists(filepath):
+        print(f"已存在，跳過：{filename}")
+        return True
+
+    print(f"[{retry+1}/{MAX_RETRIES}] 正在下載：{year_tw}年 第{month}月 → {filename}")
+
+    try:
+        driver.get(url)
+        time.sleep(3)
+
+        # 等待「另存CSV」按鈕出現
+        button = wait.until(
+            EC.presence_of_element_located((By.XPATH, "//input[@value='另存CSV']"))
+        )
+        button.click()
+
+        # 等待下載完成
+        timeout = 30
+        start_time = time.time()
+        while time.time() - start_time < timeout:
+            # 檢查是否有 .crdownload（下載中）
+            crdownloads = [f for f in os.listdir(download_dir) if f.endswith('.crdownload')]
+            csv_files = [f for f in os.listdir(download_dir) if f.endswith('.csv') and not f.endswith('.crdownload')]
+
+            if csv_files and not crdownloads:
+                latest_file = max(
+                    [os.path.join(download_dir, f) for f in csv_files],
+                    key=os.path.getctime
+                )
+                # 重新命名
+                os.rename(latest_file, filepath)
+                print(f"下載成功：{filename}")
+                return True
+            time.sleep(1)
+
+        print(f"下載逾時：{filename}")
+        return False
+
+    except Exception as e:
+        print(f"下載失敗（{year_tw}年{month}月）：{str(e)}")
+        return False
+    finally:
+        time.sleep(DELAY_BETWEEN)
+
+# ================== 主流程 ==================
+success_count = 0
+failed_tasks = []
+
+for i, (year_tw, month) in enumerate(tasks, 1):
+    print(f"\n進度：{i}/{len(tasks)}", end=" ")
+
+    downloaded = False
+    for retry in range(MAX_RETRIES):
+        if download_csv(year_tw, month, retry):
+            success_count += 1
+            downloaded = True
+            break
+        time.sleep(3)  # 重試前等待
+
+    if not downloaded:
+        failed_tasks.append((year_tw, month))
+
+# ================== 報告 ==================
+print("\n" + "="*50)
+print(f"批次下載完成！")
+print(f"成功：{success_count} 個")
+print(f"失敗：{len(failed_tasks)} 個")
+
+if failed_tasks:
+    print("\n失敗清單（可手動補下載）：")
+    for year_tw, month in failed_tasks:
+        print(f"  - {year_tw}年 第{month}月")
+
+driver.quit()
+
+# 可選：開啟資料夾
+# os.startfile(download_dir)  # Windows
+# os.system(f"open {download_dir}")  # macOS
